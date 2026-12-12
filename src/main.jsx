@@ -10,7 +10,7 @@ const PAGE = 50;
 const STATUSES = ["present", "absent", "half_day", "leave"];
 const WAGE_FACTOR = { present: 1, half_day: 0.5, absent: 0, leave: 0 };
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => { const d = new Date(); return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-"); };
 const monthNow = () => today().slice(0, 7);
 const dayOf = (s) => (s ? String(s).slice(0, 10) : "");
 const money = (n) => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
@@ -49,6 +49,8 @@ async function fetchAll(table, order) {
 }
 
 // Groups sale items into product or category rows with units, revenue and cost.
+function escapeHtml(value) { return String(value ?? "").replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c])); }
+
 function breakdown(rows, keyOf) {
   const m = {};
   for (const i of rows) {
@@ -271,15 +273,18 @@ function App() {
         if (r.error) throw r.error;
         id = r.data.id;
       }
-      for (const v of draft.filter((v) => v.size || v.colour || v.selling_price)) {
-        const r = await db.from("product_variants").insert({
+      for (const v of draft.filter((v) => v.size || v.colour || Number(v.selling_price) > 0)) {
+        const variantPayload = {
           owner_id: session.user.id,
           product_id: id,
           size: v.size || null,
           colour: v.colour || null,
-          purchase_cost: +v.purchase_cost,
-          selling_price: +v.selling_price,
-        });
+          purchase_cost: Number(v.purchase_cost || 0),
+          selling_price: Number(v.selling_price || 0),
+        };
+        const r = v.id
+          ? await db.from("product_variants").update(variantPayload).eq("id", v.id).eq("product_id", id)
+          : await db.from("product_variants").insert(variantPayload);
         if (r.error) throw r.error;
       }
       setEdit(null);
@@ -291,6 +296,9 @@ function App() {
 
   async function checkout() {
     if (!cart.length) throw Error("Cart is empty");
+    if (cart.some((x) => !Number.isInteger(Number(x.qty)) || Number(x.qty) <= 0)) throw Error("Every item quantity must be a positive whole number.");
+    if (!Number.isFinite(Number(discount)) || Number(discount) < 0 || Number(discount) > subtotal) throw Error("Discount must be between ₹0 and the subtotal.");
+    if (!Number.isFinite(Number(paid)) || Number(paid) < 0 || Number(paid) > total) throw Error("Amount received must be between ₹0 and the bill total.");
     const r = await db.rpc("checkout_bill", {
       p_customer_id: customer || null,
       p_discount: +discount,
@@ -299,7 +307,7 @@ function App() {
       p_notes: null,
       p_items: cart.map((x) => ({ variant_id: x.variant_id, quantity: x.qty })),
     });
-    if (r.error) throw r.error;
+    if (r.error) throw Error(`Checkout failed (${r.error.code || "database error"}): ${r.error.message}${r.error.details ? " — " + r.error.details : ""}${r.error.hint ? " — " + r.error.hint : ""}`);
     setCart([]);
     setDiscount(0);
     setPaid(0);
@@ -480,7 +488,8 @@ function App() {
   function printBill(s) {
     const w = window.open("", "_blank");
     if (!w) return;
-    w.document.write(`<html><body style="font:14px Arial;padding:20px;text-align:center"><img src="${logo}" style="width:190px"><h2>${settings.shop_name}</h2><p>${settings.address}<br>Phone: ${settings.shop_phone}<br>@${settings.instagram_id}</p><hr><p>Bill ${s.bill_number}<br>${s.sold_at}</p>${items.filter((i) => i.sale_id === s.id).map((i) => `<p>${i.product_name_snapshot} × ${i.quantity} — ${money(i.unit_price * i.quantity)}</p>`).join("")}<h2>${money(s.total)}</h2><p>${settings.bill_footer}</p><script>onload=()=>print()</script></body></html>`);
+    const safeItems = items.filter((i) => i.sale_id === s.id).map((i) => `<p>${escapeHtml(i.product_name_snapshot)} × ${escapeHtml(i.quantity)} — ${escapeHtml(money(i.line_total ?? Number(i.unit_price) * Number(i.quantity)))}</p>`).join("");
+    w.document.write(`<html><body style="font:14px Arial;padding:20px;text-align:center"><img src="${escapeHtml(logo)}" style="width:190px"><h2>${escapeHtml(settings.shop_name)}</h2><p>${escapeHtml(settings.address)}<br>Phone: ${escapeHtml(settings.shop_phone)}<br>@${escapeHtml(settings.instagram_id)}</p><hr><p>Bill ${escapeHtml(s.bill_number)}<br>${escapeHtml(s.sold_at)}</p>${safeItems}<h2>${escapeHtml(money(s.total))}</h2><p>${escapeHtml(settings.bill_footer)}</p><script>onload=()=>print()</script></body></html>`);
     w.document.close();
   }
 
@@ -586,7 +595,7 @@ function App() {
                       <td>{p.variants.map((v) => <div key={v.id}>{v.size} {v.colour} · {money(v.selling_price)}</div>)}</td>
                       <td>{p.active ? "Active" : "Inactive"}</td>
                       <td>
-                        <button className="link" onClick={() => { setEdit(p); setForm({ name: p.name, sku: p.sku, brand: p.brand, active: String(p.active) }); }}>Edit</button>
+                        <button className="link" onClick={() => { setEdit(p); setForm({ name: p.name, sku: p.sku || "", brand: p.brand || "", category: categoryName[p.category_id] || "", active: String(p.active) }); setDraft(p.variants.map((v) => ({ id: v.id, size: v.size || "", colour: v.colour || "", purchase_cost: v.purchase_cost || 0, selling_price: v.selling_price || 0 }))); }}>Edit</button>
                       </td>
                     </tr>
                   ))}
@@ -604,7 +613,7 @@ function App() {
                 <article key={p.id}>
                   <b>{p.name}</b>
                   {p.variants.map((v) => (
-                    <button key={v.id} className="light" disabled={(stock[v.id] || 0) <= 0} onClick={() => setCart((a) => [...a, { variant_id: v.id, name: p.name, label: v.size + " " + v.colour, price: +v.selling_price, qty: 1 }])}>
+                    <button key={v.id} className="light" disabled={(stock[v.id] || 0) <= 0} onClick={() => setCart((a) => a.some((x) => x.variant_id === v.id) ? a.map((x) => x.variant_id === v.id ? { ...x, qty: x.qty + 1 } : x) : [...a, { variant_id: v.id, name: p.name, label: v.size + " " + v.colour, price: +v.selling_price, qty: 1 }])}>
                       {v.size} {v.colour} · {money(v.selling_price)} · Stock {stock[v.id] || 0}
                     </button>
                   ))}
@@ -622,7 +631,7 @@ function App() {
               {cart.map((x) => (
                 <p key={x.variant_id}>
                   {x.name} {x.label} {money(x.price)}{" "}
-                  <input type="number" className="qty" value={x.qty} onChange={(e) => setCart((a) => a.map((y) => (y.variant_id === x.variant_id ? { ...y, qty: +e.target.value } : y)))} />
+                  <input type="number" min="1" step="1" className="qty" value={x.qty} onChange={(e) => setCart((a) => a.map((y) => (y.variant_id === x.variant_id ? { ...y, qty: e.target.value === "" ? "" : Math.max(1, Math.floor(Number(e.target.value))) } : y)))} />
                   <button className="link" onClick={() => setCart((a) => a.filter((y) => y.variant_id !== x.variant_id))}>×</button>
                 </p>
               ))}
